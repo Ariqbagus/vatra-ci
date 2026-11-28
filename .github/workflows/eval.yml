@@ -1,0 +1,124 @@
+name: eval
+
+on:
+  workflow_dispatch:
+    inputs:
+      tasks:
+        description: "Comma-separated task ids to run"
+        required: true
+        default: "wind-diaphragm-shear,seismic-diaphragm-shear,data-hall-mep-routing,lv-cable-sizing,foundation-strategy,footing-settlement-verification"
+      model_name:
+        description: "Model id on the endpoint (blank = MODEL_NAME variable)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.split.outputs.matrix }}
+    steps:
+      - id: split
+        env:
+          TASKS_IN: ${{ inputs.tasks }}
+        run: |
+          python3 - <<'EOF'
+          import json, os
+          tasks = [t.strip() for t in os.environ["TASKS_IN"].split(",") if t.strip()]
+          if not tasks:
+              raise SystemExit("no tasks given")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write("matrix=" + json.dumps({"task": tasks}) + "\n")
+          print("tasks:", tasks)
+          EOF
+
+  run:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Checkout shell
+        uses: actions/checkout@v4
+
+      - name: Checkout harness
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.HARNESS_REPO }}
+          token: ${{ secrets.HARNESS_TOKEN }}
+          path: harness-src
+
+      - name: Clone the public kit
+        run: git clone --depth 1 https://github.com/google-research/ple.git kit-src
+
+      - name: Install uv and Harbor
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          "$HOME/.local/bin/uv" tool install harbor==0.20.0 --with websockets
+
+      - name: Resolve the model and write the env file
+        env:
+          MODEL_BASE_URL: ${{ secrets.MODEL_BASE_URL }}
+          MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
+          MODEL_NAME_IN: ${{ inputs.model_name }}
+          MODEL_NAME_VAR: ${{ vars.MODEL_NAME }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -e
+          if [ -z "$MODEL_BASE_URL" ] || [ -z "$MODEL_API_KEY" ]; then
+            echo "::error::MODEL_BASE_URL / MODEL_API_KEY secrets are not set yet"
+            exit 1
+          fi
+          NAME="${MODEL_NAME_IN:-$MODEL_NAME_VAR}"
+          if [ -z "$NAME" ]; then
+            echo "::error::no model name: pass the model_name input or set the MODEL_NAME variable"
+            exit 1
+          fi
+          {
+            echo "MODEL_BASE_URL=$MODEL_BASE_URL"
+            echo "MODEL_API_KEY=$MODEL_API_KEY"
+            echo "MODEL_NAME=$NAME"
+            echo "JUDGE_BASE_URL=$MODEL_BASE_URL"
+            echo "JUDGE_API_KEY=$MODEL_API_KEY"
+            echo "JUDGE_MODEL=$NAME"
+            echo "HF_TOKEN=$HF_TOKEN"
+          } > env.local
+          echo "MODEL_NAME_RESOLVED=$NAME" >> "$GITHUB_ENV"
+          echo "model resolved: $NAME"
+
+      - name: Make the local entry
+        run: python3 scripts/make_local_entry.py harness-src harness-local "$MODEL_NAME_RESOLVED"
+
+      - name: Run one task
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          MODEL_BASE_URL: ${{ secrets.MODEL_BASE_URL }}
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          cd kit-src
+          uv run python eval/run.py ../harness-local \
+            --tasks "${{ matrix.task }}" \
+            --env-file ../env.local \
+            --model-base-url "$MODEL_BASE_URL"
+
+      - name: Collect the score files
+        if: always()
+        run: |
+          mkdir -p out
+          find kit-src/runs -name results.json -exec cp {} out/results.json \; 2>/dev/null || true
+          find kit-src/runs -name paper_score.json -exec cp {} "out/paper_score.json" \; 2>/dev/null || true
+          ls -la out || true
+
+      - name: Upload the score files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: score-${{ matrix.task }}
+          path: out/
+          if-no-files-found: warn
