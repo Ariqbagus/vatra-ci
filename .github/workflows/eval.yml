@@ -125,3 +125,11 @@ jobs:
           name: score-${{ matrix.task }}
           path: out/
           if-no-files-found: warn
+
+      - name: Upload the full run folder
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: runs-${{ matrix.task }}
+          path: kit-src/runs
+          if-no-files-found: warn
