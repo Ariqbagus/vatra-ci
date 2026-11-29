@@ -99,10 +99,13 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           MODEL_BASE_URL: ${{ secrets.MODEL_BASE_URL }}
+          PYTHONDONTWRITEBYTECODE: "1"
         run: |
           export PATH="$HOME/.local/bin:$PATH"
           cd kit-src
-          uv run python eval/run.py ../harness-local \
+          rm -rf ../harness-build
+          cp -r ../harness-local ../harness-build
+          uv run python eval/run.py ../harness-build \
             --tasks "${{ matrix.task }}" \
             --env-file ../env.local \
             --model-base-url "$MODEL_BASE_URL"
